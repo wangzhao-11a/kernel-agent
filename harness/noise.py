@@ -30,12 +30,27 @@ def load_noise(path: str = None) -> dict:
     return data
 
 
+def _npu_key(hardware: str) -> str:
+    """An explicit ascend-<soc> label wins; otherwise the local SOC (legacy 910b)."""
+    h = str(hardware or "").strip().lower()
+    if h.startswith("ascend-"):
+        return h
+    from harness.device import npu_hardware_label
+
+    return npu_hardware_label()
+
+
 def device_key(device: str = None, hardware: str = None) -> str:
-    """Map an actual device string (preferred) or a hardware label to a noise key."""
+    """Map an actual device string (preferred) or a hardware label to a noise key.
+
+    NPUs are keyed by SOC (ascend-910b, ascend-950, ...).  A SOC without its
+    own calibration gets no epsilon, which keeps its success gate closed
+    instead of borrowing another chip's noise level.
+    """
     d = str(device or "").strip().lower()
     if d and d != "auto":
         if "npu" in d or "ascend" in d:
-            return "ascend-910b"
+            return _npu_key(hardware)
         if "cuda" in d or "nvidia" in d or "gpu" in d:
             return "cuda"
         if "cpu" in d:
@@ -43,7 +58,7 @@ def device_key(device: str = None, hardware: str = None) -> str:
     h = str(hardware or "").strip().lower()
     if h:
         if "ascend" in h or "npu" in h:
-            return "ascend-910b"
+            return _npu_key(h)
         if "nvidia" in h or "cuda" in h or "gpu" in h:
             return "cuda"
         if "cpu" in h:

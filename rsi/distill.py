@@ -5,7 +5,10 @@
 For every (not yet distilled) attempt it:
   1. attributes the practices used — agent-declared names first, source keywords as fallback;
   2. links practice <-> measured effect <-> declared expectation (calibration error);
-  3. updates stats, narrows applicability conditions, and records combination rules.
+  3. updates stats, narrows applicability conditions, and records combination rules;
+  4. credits every parent->child edit as a local A/B (rsi.steps) and keeps the
+     measured edits as memory -- the route to `supported`, below `verified`.
+A correctness failure is charged only to the practices its edit introduced.
 Already-distilled attempts are skipped unless --force is given.
 """
 from __future__ import annotations
@@ -28,6 +31,7 @@ from rsi.detectors import code_only as _detector_code_only  # noqa: E402
 from rsi.detectors import match as detector_match  # noqa: E402
 from rsi.exemplars import record_exemplar, update_descendant_gain  # noqa: E402
 from rsi.provenance import provenance  # noqa: E402
+from rsi.steps import append_steps, extract_steps, step_id  # noqa: E402
 from rsi.store import DEFAULT_ROOT, StrategyStore  # noqa: E402
 from rsi.trajectory import build_trajectory, read_json, replay_trajectory, write_jsonl  # noqa: E402
 
@@ -146,6 +150,70 @@ def attribute_from_source(source: str, store: StrategyStore, feats: dict) -> lis
     return sorted(set(ids))
 
 
+def used_strategies(attempt: dict, store: StrategyStore, feats: dict, keyword_fallback: bool = True):
+    """(practices the attempt verifiably uses, declared-but-absent practices).
+
+    Declared practices are resolved and checked against the source with their
+    detectors; without any declaration, keyword attribution on the code is the
+    fallback (unless keyword_fallback=False).  Declarations are never topped up
+    with keyword hits, otherwise an unverifiable claim would still buy evidence.
+    """
+    declared = [str(d) for d in (attempt.get("strategies_declared") or []) if str(d).strip()]
+    source = attempt.get("solution_source") or ""
+    if not declared:
+        if not keyword_fallback:
+            return [], []
+        return attribute_from_source(source, store, feats), []
+    resolved = [r for r in (resolve_declared(d, store) for d in expand_declared(declared, store)) if r]
+    verified, claimed_only = [], []
+    for sid in resolved:
+        detector = (store.strategies.get(sid) or {}).get("detector")
+        if detector and not detector_match(detector, source):
+            claimed_only.append(sid)
+        else:
+            verified.append(sid)
+    return sorted(set(verified)), claimed_only
+
+
+def _distill_steps(traj: dict, store: StrategyStore, feats: dict, run_id: str,
+                   hardware: str, dtype: str, epsilon, force: bool) -> dict:
+    """Credit parent->child edits (rsi.steps) and keep the measured ones as memory."""
+    summary = {"n": 0, "effective": 0, "neutral": 0, "negative": 0, "broke": 0,
+               "credited": 0, "stored": 0, "supported": []}
+    if traj.get("steps_distilled") and not force:
+        summary["skipped"] = "already distilled"
+        return summary
+    # Step credit needs a declaration: keyword hits ("tile", "split", "core")
+    # are too weak to promote a practice.  Undeclared edits are still kept as
+    # measured-edit memory, just without a practice attached.
+    steps = extract_steps(traj.get("attempts", []), epsilon=epsilon,
+                          used_fn=lambda a: used_strategies(a, store, feats, keyword_fallback=False)[0])
+    rows = []
+    for step in steps:
+        step.update({
+            "run_id": run_id,
+            "task": traj.get("task") or "",
+            "op_class": feats.get("op_class") or "",
+            "hardware": hardware,
+            "dtype": dtype,
+        })
+        step["id"] = step_id(run_id, step)
+        summary["n"] += 1
+        summary[step["outcome"]] = summary.get(step["outcome"], 0) + 1
+        for sid in step.get("delta") or []:
+            if sid not in store.strategies:
+                continue
+            before = (store.strategies[sid] or {}).get("confidence")
+            after = store.record_step(sid, step).get("confidence")
+            summary["credited"] += 1
+            if after == "supported" and before != "supported":
+                summary["supported"].append(sid)
+        rows.append(step)
+    summary["stored"] = append_steps(store.root, rows)
+    traj["steps_distilled"] = True
+    return summary
+
+
 def distill_run(run_dir: str, store: StrategyStore = None, verify: bool = False,
                 device: str = "auto", timeout: float = 600.0, force: bool = False,
                 results_file: str = None, strict_provenance: bool = True) -> dict:
@@ -167,6 +235,7 @@ def distill_run(run_dir: str, store: StrategyStore = None, verify: bool = False,
         "exemplar": None,
         "descendant_gain": [],
         "skills": [],
+        "steps": None,
     }
     prov = provenance({"device": traj.get("device"), "hardware": traj.get("hardware")})
     report["provenance"] = prov
@@ -198,6 +267,7 @@ def distill_run(run_dir: str, store: StrategyStore = None, verify: bool = False,
             ablations[str(row["ablation_of"])] = row
     touched = set()
     best = None  # (attempt, used_ids, speedup, outcome, contributions)
+    last_pass_used = None  # verified practices of the most recent passing attempt
 
     def _ablation_info(sid, full_ci):
         """(field for the evidence row, whether the removal significantly hurt)."""
@@ -267,33 +337,30 @@ def distill_run(run_dir: str, store: StrategyStore = None, verify: bool = False,
         expected = attempt.get("expected_speedup")
         declared = [str(d) for d in (attempt.get("strategies_declared") or []) if str(d).strip()]
         declared_for_resolution = expand_declared(declared, store)
-
-        resolved = [r for r in (resolve_declared(d, store) for d in declared_for_resolution) if r]
-        source = attempt.get("solution_source") or ""
-        verified_declared, claimed_only = [], []
-        for sid in resolved:
-            detector = (store.strategies.get(sid) or {}).get("detector")
-            if detector and not detector_match(detector, source):
-                claimed_only.append(sid)
-            else:
-                verified_declared.append(sid)
+        used, claimed_only = used_strategies(attempt, store, feats)
         if claimed_only:
             report["claimed_only"].append({
                 "iter": attempt.get("iter"),
                 "strategies": sorted(set(claimed_only)),
                 "reason": "declared practice not found in the solution source",
             })
-        if declared:
-            # Declarations are checked; do not fall back to keyword attribution,
-            # otherwise an unverifiable claim would still buy evidence.
-            used = sorted(set(verified_declared))
-        else:
-            used = attribute_from_source(source, store, feats)
         full_ci = attempt.get("speedup_ci")
         if status not in ("pass", "pass_unstable"):
             outcome = "failure"
+            # A new bug belongs to what this edit introduced: practices the last
+            # passing solution already used kept working there, so they are not
+            # charged with this failure (rsi.steps records it as a `broke` step).
+            inherited = set(last_pass_used or ())
+            blamed = [sid for sid in used if sid not in inherited]
+            if len(blamed) < len(used):
+                report.setdefault("failure_scoped", []).append({
+                    "iter": attempt.get("iter"),
+                    "not_blamed": sorted(set(used) - set(blamed)),
+                })
+            used = blamed
         else:
             outcome = classify(full_ci, eps)
+            last_pass_used = list(used)
         is_best = bool(best_path and status in ("pass", "pass_unstable")
                        and os.path.abspath(str(attempt.get("solution") or "")) == best_path)
         contributions = {}
@@ -346,6 +413,11 @@ def distill_run(run_dir: str, store: StrategyStore = None, verify: bool = False,
                     report["created"].append({"strategy": st["id"], "statement": st["statement"]})
 
         attempt["distilled"] = True
+
+    # Step credit: every edit is also an A/B against its parent (rsi.steps).
+    if report["replay_ok"] is not False:
+        report["steps"] = _distill_steps(traj, store, feats, run_id, hardware, dtype,
+                                         epsilon, force)
 
     # P4.4: a strategy that just became verified compiles its best solution into
     # a parameterized skill; two independent harness runs validate the template.
@@ -466,6 +538,13 @@ def main(argv=None) -> int:
             len(report["evidence"]), len(report["created"]), len(report["combos"]),
             len(report["refined"]), len(report["skipped"]), len(report.get("skills") or []),
             len(report.get("claimed_only") or [])))
+        steps = report.get("steps") or {}
+        if steps.get("n"):
+            print("  steps: %d (effective %d, neutral %d, negative %d, broke %d) | stored %d | "
+                  "newly supported: %s" % (
+                steps["n"], steps.get("effective", 0), steps.get("neutral", 0),
+                steps.get("negative", 0), steps.get("broke", 0), steps.get("stored", 0),
+                ", ".join(steps.get("supported") or []) or "-"))
         for row in (report.get("skills") or [])[:3]:
             print("    skill %s: %s (%s, passes=%s)" % (
                 row.get("name"), row.get("status"), row.get("confidence"), row.get("passes")))

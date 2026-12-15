@@ -90,6 +90,10 @@ def load_run(run_dir: str) -> dict:
     if best_speedup is None and passes:
         best_speedup = max(float(a.get("speedup") or 0.0) for a in passes)
     speedups = [float(a.get("speedup") or 0.0) for a in passes]
+    fractions = [float((a.get("roofline") or {}).get("fraction"))
+                 for a in attempts
+                 if a.get("status") in ("pass", "pass_unstable")
+                 and (a.get("roofline") or {}).get("fraction") is not None]
     prov = provenance(meta)
     strategies = set()
     for attempt in attempts:
@@ -109,6 +113,7 @@ def load_run(run_dir: str) -> dict:
         "pass_rate": (len(passes) / len(attempts)) if attempts else 0.0,
         "best_speedup": float(best_speedup) if best_speedup is not None else None,
         "median_pass_speedup": statistics.median(speedups) if speedups else None,
+        "roofline_fraction": max(fractions) if fractions else None,
         "features": meta.get("features") or {},
         "strategies": sorted(strategies),
         "provenance": prov,
@@ -409,6 +414,36 @@ def holdout_label(task_name: str) -> str:
     return "shape-x0.5"
 
 
+NEAR_ROOFLINE = 0.85
+
+
+def learning_progress(valid_runs: list, window: int = 2, min_gain: float = 0.01) -> dict:
+    """Is practicing this task still paying off?
+
+    improving: the latest run beat every earlier run by more than min_gain.
+    stalled:   at least window+1 runs, and the last `window` runs did not beat
+               the best of the runs before them.
+    A curriculum that only scores gaps keeps choosing the hardest task forever;
+    learning progress is what tells "hard but moving" from "hard and stuck".
+    """
+    ordered = sorted(valid_runs, key=lambda r: str(r.get("timestamp") or ""))
+    bests = [float(r.get("best_speedup") or 0.0) for r in ordered]
+    fractions = [r.get("roofline_fraction") for r in ordered if r.get("roofline_fraction") is not None]
+    info = {"state": "unknown", "runs": len(ordered), "window": window,
+            "roofline_fraction": fractions[-1] if fractions else None}
+    if len(bests) >= window + 1:
+        prior, recent = max(bests[:-window]), max(bests[-window:])
+        info.update(prior_best=prior, recent_best=recent)
+        if prior > 0 and recent <= prior * (1.0 + min_gain):
+            info["state"] = "stalled"
+            return info
+    if len(bests) >= 2:
+        prior, recent = max(bests[:-1]), bests[-1]
+        info.update(prior_best=prior, recent_best=recent)
+        info["state"] = "improving" if prior > 0 and recent > prior * (1.0 + min_gain) else "flat"
+    return info
+
+
 def build_plan(report: dict, top: int = 6, kind: str = "") -> list:
     runs = report["runs"]
     all_tasks = report["tasks"]
@@ -444,8 +479,24 @@ def build_plan(report: dict, top: int = 6, kind: str = "") -> list:
             score += 5.0
             reasons.append("no valid performance evidence")
         if best is not None and best < 1.10:
-            score += 3.0 * (1.10 - best) / 0.10
+            # Bounded: the old 3*(1.10-best)/0.10 gave a 0.11x task +29.7 and
+            # kept it at the top of every plan no matter how often it stalled.
+            score += 3.0 * min(1.0, (1.10 - best) / 0.10)
             reasons.append("best %.3fx below 1.10x" % best)
+        learning = learning_progress(valid_runs)
+        if learning["state"] == "improving":
+            score += 1.5
+            reasons.append("improving: latest run %.3fx beat the earlier best %.3fx"
+                           % (learning["recent_best"], learning["prior_best"]))
+        elif learning["state"] == "stalled":
+            score -= 2.0
+            reasons.append("stalled: the last %d runs did not beat %.3fx — more practice of the same "
+                           "kind is unlikely to help; add knowledge (facts/cards) or change form first"
+                           % (learning["window"], learning["prior_best"]))
+        fraction = learning.get("roofline_fraction")
+        if fraction is not None and fraction >= NEAR_ROOFLINE:
+            score -= 2.0
+            reasons.append("near the achievable roofline (%.0f%%): little headroom left" % (100 * fraction))
         if attempts and pass_rate < 0.60:
             score += 2.0 * (0.60 - pass_rate) / 0.60
             reasons.append("pass rate %.0f%% below 60%%" % (pass_rate * 100))
@@ -550,6 +601,8 @@ def build_plan(report: dict, top: int = 6, kind: str = "") -> list:
                 "last_run": last,
             },
             "constraints": constraints,
+            "learning": learning,
+            "needs_knowledge": learning["state"] == "stalled",
             "protocol": {
                 "seeds": 3,
                 "forms": forms,

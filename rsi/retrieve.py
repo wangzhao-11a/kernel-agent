@@ -34,8 +34,30 @@ def _quality(strategy: dict) -> float:
     # if it occasionally measures fast (P3.3).
     base = rate * (1.0 + 0.5 * (ema - 1.0)) / (1.0 + max(0.0, calibration))
     explore = 0.25 / math.sqrt(1.0 + applied)
-    confidence = {"seed": 0.15, "verified": 0.30, "candidate": 0.05}.get(strategy.get("confidence"), 0.1)
-    return base + explore + confidence
+    confidence = {"seed": 0.15, "verified": 0.30, "supported": 0.22,
+                  "candidate": 0.05}.get(strategy.get("confidence"), 0.1)
+    return base + explore + confidence + _step_quality(strategy)
+
+
+def _step_quality(strategy: dict) -> float:
+    """Task-relative evidence from parent->child steps (rsi.steps).
+
+    The mean log gain of single-change steps is comparable across tasks, unlike
+    the EMA of absolute speedups above; it moves the score by up to +-0.8 and
+    needs three single-change steps for full weight.  A practice whose edits
+    often break correctness pays an implementation-risk penalty (it may still
+    work; it is just expensive to get right).
+    """
+    ss = strategy.get("step_stats") or {}
+    n = int(ss.get("log_gain_n") or 0)
+    term = 0.0
+    if n:
+        mean_gain = float(ss.get("log_gain_sum") or 0.0) / n
+        term += 0.8 * math.tanh(10.0 * mean_gain) * min(1.0, n / 3.0)
+    total = sum(int(ss.get(k) or 0) for k in ("effective", "neutral", "negative", "broke"))
+    if total >= 2:
+        term -= 0.3 * int(ss.get("broke") or 0) / total
+    return term
 
 
 def _match(strategy: dict, feats: dict, hardware: str) -> float:
@@ -130,6 +152,16 @@ def priors_block(feats: dict, hardware: str, matched: list, combos: list, attemp
             marks.append("no history")
         if stats.get("ema_speedup"):
             marks.append("EMA %.2fx" % float(stats["ema_speedup"]))
+        ss = strategy.get("step_stats") or {}
+        if ss.get("log_gain_n"):
+            marks.append("A/B edits +%d/=%d/-%d (mean %+.1f%%)" % (
+                int(ss.get("single_effective") or 0),
+                int(ss.get("log_gain_n") or 0) - int(ss.get("single_effective") or 0)
+                - int(ss.get("single_negative") or 0),
+                int(ss.get("single_negative") or 0),
+                100.0 * (math.exp(float(ss.get("log_gain_sum") or 0.0) / int(ss["log_gain_n"])) - 1.0)))
+        if ss.get("broke"):
+            marks.append("broke correctness in %d edit(s)" % int(ss["broke"]))
         cond = strategy.get("conditions") or {}
         cond_bits = []
         if cond.get("hardware"):
@@ -160,8 +192,10 @@ def priors_block(feats: dict, hardware: str, matched: list, combos: list, attemp
                 break
             lines.append(line)
             used += len(line) + 1
-    footer = ("In write_solution include \"strategies\" (names or ids you applied) and "
-              "\"expected_speedup\" (your prediction): they update this pool for later tasks.")
+    footer = ("Evidence levels: seed = textbook hypothesis, never measured here; candidate = measured, "
+              "not attributed; supported = won single-change A/B edits in >=2 runs; verified = ablation "
+              "+ holdout reproduced. In write_solution include \"strategies\" (names or ids you applied), "
+              "\"expected_speedup\" and \"parent\" (the iteration you edited): they update this pool.")
     if used + len(footer) + 1 <= max_chars:
         lines.append(footer)
     note = _calibration_note(matched)

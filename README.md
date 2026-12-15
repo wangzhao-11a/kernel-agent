@@ -48,9 +48,10 @@ This repository is an attempt at all three, in a form small enough to read.
 ```bash
 pip install numpy
 
-# 22 checks: parsers, pipeline, correctness gates, timeout isolation,
+# core checks: parsers, pipeline, correctness gates, timeout isolation,
 # replay agent, RSI store/retrieval/refinement, memory and forms.
 python scripts/self_test.py
+python scripts/rsi_v2_selftest.py   # step credit, roofline, judgment, curriculum
 
 # run one task with a reference solution on CPU
 python -m harness.runner --task tasks/level2/moe_finalize_routing.py \
@@ -143,6 +144,13 @@ explainable; there are no embeddings.
 **Condition narrowing.** If a strategy succeeds on one shape family and fails on
 another, the condition set narrows instead of the claim being kept globally.
 
+**Credit per edit.** Every edit is also an A/B against its parent attempt
+(`rsi.steps`): the practices it introduced get the task-relative ratio, a
+correctness failure is charged only to what the edit introduced, and measured
+edits (with a bounded diff) are kept in `steps.jsonl` for later runs to recall.
+Evidence levels: `seed` → `candidate` → `supported` (single-change wins in two
+runs) → `verified` (ablation + holdout). See `SELF_EVOLUTION.md` §3b.
+
 **Memory.** Three additional stores:
 - `facts.jsonl` — authoritative constraints (API rules, alignment, launch rules);
 - `failures.jsonl` — error signature + stage + minimal repro + workaround;
@@ -181,6 +189,17 @@ python -m harness.profile_runner --task tasks/level1/vector_add.py \
 The profile summary is fed back into the agent's next prompt as a bottleneck
 block (e.g. "host sync dominates", "allocation overhead dominates").
 
+**Roofline headroom.** Measure the achievable peaks once per device, then every
+passing attempt reports how close it is to the floor; the loop uses it to say
+"finish" near the roofline and "switch mechanism" on a plateau far from it:
+
+```bash
+python scripts/calibrate_roofline.py --device npu --write   # fills configs/roofline.json
+```
+
+A task can state its minimum work with `def work(*inputs): return {"bytes": ..., "flops": ...}`;
+elementwise and reduction tasks fall back to "inputs read once + outputs written once".
+
 ---
 
 ## What this is not
@@ -198,7 +217,12 @@ block (e.g. "host sync dominates", "allocation overhead dominates").
 - The core loop is tested on CPU with NumPy and torch. CUDA and NPU paths need
   the corresponding hardware and a matching torch/torch_npu install.
 - The shipped reference solutions are correctness oracles, not optimized kernels.
-- Three repetitions are a screening signal, not statistical proof. For
+- RSI on vs off has been measured once (P5, `EXPERIMENT.md`): a tiny knowledge
+  base hurt, a modest one was neutral. The per-edit credit and roofline judgment
+  added since then have not been through that experiment yet.
+- Speedup CIs use a t-interval on log ratios below 8 rounds (the bootstrap of
+  the median collapses to [min, max] there). Few rounds remain a screening
+  signal, not statistical proof. For
   statistically gated service-level tuning, see the sister project
   [`infer-rsi`](https://github.com/wangzhao-11a/infer-rsi).
 

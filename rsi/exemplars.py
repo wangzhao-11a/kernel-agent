@@ -150,6 +150,12 @@ def _score(row: dict, feats: dict, hardware: str) -> float:
     if row.get("task") == feats.get("name"):
         score += 0.4  # an exemplar from the same task is the strongest hint
     score += 0.2 * min(2.0, float(row.get("speedup") or 1.0) - 1.0)
+    # Metaproductivity (HGM-style): an exemplar whose descendants went further
+    # is a better starting point than its own speedup says.  descendant_gain is
+    # recorded by distill (P3.5) but was never read before.
+    own = max(1e-6, float(row.get("speedup") or 0.0))
+    relative = max(0.0, float(row.get("descendant_gain") or 0.0)) / own
+    score += 0.3 * min(1.0, 5.0 * relative)
     return score
 
 

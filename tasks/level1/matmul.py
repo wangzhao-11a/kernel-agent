@@ -25,3 +25,10 @@ TASK = {
 
 def reference(x, w):
     return x @ w
+
+
+def work(x, w):
+    """Minimum work for the roofline line: 2*M*N*K flops; x and w read once, out written once."""
+    m, k = x.shape
+    n = w.shape[1]
+    return {"flops": 2 * m * n * k, "bytes": (m * k + k * n + m * n) * x.element_size()}
