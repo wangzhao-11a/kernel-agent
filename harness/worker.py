@@ -36,6 +36,7 @@ from . import device as dev
 from . import guard as guard_mod
 from . import measure as measure_mod
 from . import noise as noise_mod
+from . import roofline as roofline_mod
 from .tasks import TaskLoadError, load_task
 
 # Bound at import: the report must not depend on the module attribute `time`.
@@ -658,6 +659,11 @@ def main(argv=None) -> int:
         "device_sync": dev.is_accelerator(device),
         "unit": "ms",
     }
+    # Roofline headroom (best effort, never changes the verdict): only on a
+    # device with a measured peak in configs/roofline.json.
+    result["timing"]["roofline"] = roofline_mod.measure(
+        task, input_sets[0], (measurement.get("solution") or {}).get("median_ms") or 0.0,
+        device, reference_fn=_wrap_inference(task.reference))
 
     # (5) Post-timing probe: inputs changed after the last timed call, so a
     #     memoized output no longer matches the reference of the current input.

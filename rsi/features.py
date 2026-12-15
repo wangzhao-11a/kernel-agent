@@ -26,6 +26,12 @@ def hardware_from_device(device: str, override: str = "") -> str:
     if override:
         return override
     d = str(device).lower()
+    if d.startswith("npu") or d.startswith("ascend"):
+        # Label by the actual SOC (ascend-910b / ascend-950 / ...): scope
+        # matching and noise calibration must not mix chips.
+        from harness.device import npu_hardware_label
+
+        return npu_hardware_label()
     for prefix, label in HARDWARE_ALIASES:
         if d.startswith(prefix):
             return label

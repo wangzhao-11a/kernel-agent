@@ -25,9 +25,11 @@ pool: declare which known practices you applied and predict the speedup, so the 
 Reply with exactly ONE JSON object, no prose outside it:
   {{"action": "write_solution", "content": "<complete python source>",
    "strategies": ["<names or ids of practices you applied>"],
-   "expected_speedup": 1.25}}
-      strategies / expected_speedup are optional but strongly encouraged: they feed the
-      strategy pool (calibration + evidence) for this and later tasks.
+   "expected_speedup": 1.25, "parent": 3}}
+      strategies / expected_speedup / parent are optional but strongly encouraged: they feed
+      the strategy pool. `parent` is the iteration whose solution you edited (default: the
+      latest passing one); each edit is credited as an A/B against its parent, so changing
+      one practice per edit is what turns a win into reusable evidence.
   {{"action": "run_eval"}}
       Re-evaluate the current solution unchanged.
   {{"action": "profile"}}
@@ -38,15 +40,18 @@ Reply with exactly ONE JSON object, no prose outside it:
 
 ## Strategy
 1. First get a simple, correct implementation accepted (clean correctness beats raw speed).
-2. When code exemplars or priors are provided, treat them as verified clues for matching
-   conditions — reuse their ideas, but re-check correctness and try to beat their speedup.
-2. Then optimize one change at a time: prefer practices from the tuning priors that match this
-   task's conditions; fuse elementwise chains, avoid extra memory passes, avoid host-device syncs,
-   improve memory access patterns, use faster fused library calls where allowed. When a profiling
-   breakdown is present, attack the op that dominates self time first. Re-check correctness after
-   every change.
-3. If evaluation fails, read the error/reason carefully and fix the root cause.
-4. If timings look unstable, re-run. Keep your best version; never trade correctness for speed.
+2. Weigh prior knowledge by its evidence level. Code exemplars and measured edits (st-...) were
+   measured on matching conditions: reuse their ideas, re-check correctness, try to beat them.
+   Tuning priors marked `seed` are textbook hypotheses that were never measured here; `supported`
+   and `verified` ones have local evidence. A prior is a suggestion, not an instruction: if one
+   breaks correctness twice, drop it or fix the specific bug, do not re-apply it unchanged.
+3. Then optimize one change at a time: fuse elementwise chains, avoid extra memory passes, avoid
+   host-device syncs, improve memory access patterns, use faster fused library calls where
+   allowed. When a profiling breakdown is present, attack the op that dominates self time first.
+   When a roofline line is present, it says how much headroom is left: near the floor, stop
+   tuning; far from it after a plateau, change the mechanism rather than its parameters.
+4. If evaluation fails, read the error/reason carefully and fix the root cause.
+5. If timings look unstable, re-run. Keep your best version; never trade correctness for speed.
 """
 
 _TASK = """# Task: {name} (level {level}) — device `{device}`
@@ -137,8 +142,11 @@ def build_ablation_prompt(task, source: str, strategy: dict) -> str:
 
 
 def build_feedback(iteration: int, status: str, summary: str, speedup: float, best: dict,
-                   hints: str = "", profiling: str = "") -> str:
+                   hints: str = "", profiling: str = "", roofline: str = "",
+                   judgment=None) -> str:
     lines = ["Evaluation result (iteration %d):" % iteration, "```", summary, "```"]
+    if roofline:
+        lines.append(roofline)
     if profiling:
         lines.append("Profiling (op-level self time):")
         lines.append("```")
@@ -158,5 +166,7 @@ def build_feedback(iteration: int, status: str, summary: str, speedup: float, be
         lines.append("Best so far: %s at %.3fx." % (best.get("status"), best.get("speedup", 0.0)))
     if hints:
         lines.append(hints)
+    for line in judgment or ():
+        lines.append(line)
     lines.append("Reply with exactly one JSON action.")
     return "\n".join(lines)

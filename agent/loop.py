@@ -50,13 +50,16 @@ from rsi.distill import attribute_from_source, distill_run, expand_declared, res
 from rsi.exemplars import render_exemplars_index, retrieve_exemplars  # noqa: E402
 from rsi.features import hardware_from_device, task_features  # noqa: E402
 from rsi.forms import form_for, form_hint  # noqa: E402
+from rsi.judgment import RunJudge  # noqa: E402
 from rsi.memory import MemoryStore  # noqa: E402
 from rsi.memory import shape_signature  # noqa: E402
 from rsi.provenance import provenance  # noqa: E402
 from rsi.retrieve import combos_for, failure_hints, priors_block, retrieve  # noqa: E402
 from rsi.store import DEFAULT_ROOT as DEFAULT_KNOWLEDGE_ROOT  # noqa: E402
+from rsi.steps import find_step, read_steps, render_steps_index, retrieve_steps  # noqa: E402
 from rsi.store import StrategyStore  # noqa: E402
 from rsi.trajectory import build_trajectory  # noqa: E402
+from harness import roofline as roofline_mod  # noqa: E402
 
 
 def parse_action(text: str):
@@ -107,6 +110,14 @@ def _recall_record(store, mem, record_id: str, knowledge_root: str):
     rid = str(record_id or "").strip()
     if not rid:
         return None
+    # Measured edits (rsi.steps): parent->child diffs with their A/B ratio.
+    if rid.startswith("st-"):
+        if rid == "st-":
+            rows = read_steps(knowledge_root)
+            row = rows[-1] if rows else None
+        else:
+            row = find_step(knowledge_root, rid)
+        return json.dumps(row, ensure_ascii=False, indent=2) if row else None
     # Category aliases used by the plan's recall contract.
     aliases = {
         "f-": "fact", "fl-": "failure", "sk-": "skill", "s-": "strategy", "ex-": "exemplar",
@@ -258,6 +269,10 @@ def main(argv=None) -> int:
     priors = priors_block(feats, hardware, matched, combos) if use_rsi else ""
     exemplars = retrieve_exemplars(args.knowledge_root, feats, hardware, top_k=2) if use_rsi else []
     exemplar_block = render_exemplars_index(exemplars)
+    steps_shown = retrieve_steps(args.knowledge_root, feats, hardware, top_k=3) if use_rsi else []
+    steps_block = render_steps_index(steps_shown)
+    if steps_block:
+        exemplar_block = (exemplar_block + "\n\n" + steps_block) if exemplar_block else steps_block
     form = form_for(feats)
     form_block = form_hint(feats)
     mem = MemoryStore(args.knowledge_root) if (use_rsi and not args.no_memory) else None
@@ -289,6 +304,10 @@ def main(argv=None) -> int:
             kb_auto = {"id": top_card["id"], "title": top_card.get("title")}
             kb_block = (kb_block + "\n\n### Auto-loaded top card (best match for a kernel-form task)\n"
                         "```markdown\n" + body + "\n```")
+    judge = RunJudge()
+    last_pass_used = []  # practices of the latest passing solution (edit deltas)
+    strategy_names = ({sid: (st.get("key") or st.get("statement") or sid)
+                       for sid, st in store.strategies.items()} if use_rsi else {})
     kb_reads = []
     note_count = 0
     notes_written = []
@@ -369,8 +388,8 @@ def main(argv=None) -> int:
                 "out_dir": res.get("out_dir")}
         return text, meta
 
-    def evaluate(path: str, it: int, declared, expected) -> str:
-        nonlocal passed_count
+    def evaluate(path: str, it: int, declared, expected, parent=None) -> str:
+        nonlocal passed_count, last_pass_used
         result = run_evaluation(
             task=args.task, solution=path, device=args.device, timeout=args.timeout,
             warmup=args.warmup, rep=args.rep, trials=args.trials,
@@ -424,6 +443,8 @@ def main(argv=None) -> int:
             "shape_signature": shape_sig,
             "error": result.get("error"),
             "expected_speedup": expected,
+            "parent_iter": parent,
+            "roofline": timing.get("roofline"),
             "strategies_declared": list(declared),
             "strategies_used": resolved,
             "exemplars_used": [row["id"] for row in exemplars],
@@ -473,8 +494,18 @@ def main(argv=None) -> int:
             best.update(status=status, speedup=speedup, path=path, uses_triton=uses_kernel)
 
         hints = failure_hints(matched, attempted_ids) if (use_rsi and not passed_ok) else ""
+        # Edit delta against the latest passing solution: what this attempt introduced.
+        delta = [sid for sid in resolved if sid not in last_pass_used]
+        judgment = judge.observe(status, speedup=speedup, epsilon=timing.get("epsilon"),
+                                 delta=delta, roofline=timing.get("roofline"), names=strategy_names)
+        if judgment:
+            log("judgment", "\n".join(judgment), meta={"iteration": it})
+        if passed_ok:
+            last_pass_used = list(resolved)
         return build_feedback(iteration=it, status=status, summary=summary, speedup=speedup,
-                              best=best, hints=hints, profiling=profile_text)
+                              best=best, hints=hints, profiling=profile_text,
+                              roofline=roofline_mod.render(timing.get("roofline")),
+                              judgment=judgment)
 
     for iteration in range(1, max_iters + 1):
         try:
@@ -521,13 +552,15 @@ def main(argv=None) -> int:
                 declared = [declared]
             declared = [str(d).strip() for d in declared if str(d).strip()]
             expected = _as_float(action.get("expected_speedup"))
+            parent = _as_float(action.get("parent"))
+            parent = int(parent) if parent is not None and 0 < parent < iteration else None
             if not isinstance(content, str) or not content.strip():
                 message = "write_solution needs a non-empty 'content' string containing the full source."
             else:
                 current_path = os.path.join(run_dir, "solution_iter%02d.py" % iteration)
                 with open(current_path, "w", encoding="utf-8") as fh:
                     fh.write(content)
-                message = evaluate(current_path, iteration, declared, expected)
+                message = evaluate(current_path, iteration, declared, expected, parent=parent)
         elif kind == "run_eval":
             if current_path is None:
                 message = "No solution submitted yet. Use write_solution first."
@@ -536,12 +569,12 @@ def main(argv=None) -> int:
         elif kind == "recall":
             record_id = str(action.get("id") or "").strip()
             if not record_id:
-                message = "recall needs an \"id\" (one of f-/fl-/sk-/s-/ex-)."
+                message = "recall needs an \"id\" (one of f-/fl-/sk-/s-/ex-/st-)."
             else:
                 body = _recall_record(store, mem, record_id, args.knowledge_root)
                 if body is None:
                     message = ("No memory record with id %r. Expected a fact (f-), failure (fl-), "
-                               "skill (sk-), strategy (s-) or exemplar (ex-) id from the index." % record_id)
+                               "skill (sk-), strategy (s-), exemplar (ex-) or measured edit (st-) id from the index." % record_id)
                 else:
                     log("recall", "read %s (%d chars)" % (record_id, len(body)),
                         meta={"iteration": iteration, "id": record_id})
@@ -752,6 +785,7 @@ def main(argv=None) -> int:
                                for s, score, _match in matched],
             "attempted": sorted(attempted_ids),
             "exemplars": [row["id"] for row in exemplars],
+            "steps_shown": [row.get("id") for row in steps_shown],
             "kb_root": args.kb_root if use_rsi else "",
             "kb_candidates": [card["id"] for card in kb_cards],
             "kb_reads": list(dict.fromkeys(kb_reads)),
@@ -793,6 +827,7 @@ def main(argv=None) -> int:
                 "skipped": len(report["skipped"]),
                 "replay_ok": report["replay_ok"],
                 "provenance_valid": (report.get("provenance") or {}).get("valid"),
+                "steps": report.get("steps"),
             }
             log("system", "strategy pool updated: %s" % json.dumps(distill_summary))
             print("strategy pool updated: evidence=%d created=%d combos=%d refined=%d"

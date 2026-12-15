@@ -118,6 +118,53 @@ def device_info(device: str) -> dict:
     return info
 
 
+_SOC_NAME = None
+LEGACY_NPU_LABEL = "ascend-910b"
+
+
+def npu_soc_name() -> str:
+    """Device name reported by torch_npu (e.g. 'Ascend910B4'), or '' when unavailable."""
+    global _SOC_NAME
+    if _SOC_NAME is None:
+        name = ""
+        try:
+            import torch_npu  # noqa: F401
+            t = torch_module()
+            name = str(t.npu.get_device_name(0) or "")
+        except Exception:
+            name = ""
+        _SOC_NAME = name
+    return _SOC_NAME
+
+
+def soc_label(name: str) -> str:
+    """Map a device name to the hardware label used for scope and calibration keys."""
+    n = str(name or "").lower().replace(" ", "").replace("-", "")
+    if not n:
+        return ""
+    if "950" in n:
+        return "ascend-950"
+    if "910_93" in n or "91093" in n or "910c" in n:
+        return "ascend-910c"
+    if n.startswith("ascend910b"):
+        return "ascend-910b"
+    if n.startswith("ascend910"):
+        return "ascend-910"
+    if "310p" in n:
+        return "ascend-310p"
+    return "ascend-npu"
+
+
+def npu_hardware_label() -> str:
+    """The SOC label of the local NPU.
+
+    Every NPU used to be labelled ascend-910b, so a 950 run borrowed the 910B
+    noise epsilon and wrote memory under the 910B scope.  Without torch_npu
+    (a CPU mechanics run that only names an NPU) the legacy label is kept.
+    """
+    return soc_label(npu_soc_name()) or LEGACY_NPU_LABEL
+
+
 def flush_buffer(device: str, cap_mb: int = 256):
     """Allocate (once) a scratch buffer used to evict L2 between timed iterations."""
     t = torch_module()

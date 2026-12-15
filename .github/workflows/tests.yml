@@ -36,5 +36,7 @@ jobs:
         run: python scripts/first_turn_budget_selftest.py
       - name: Planning uses memory constraints self-test
         run: python scripts/plan_memory_selftest.py
+      - name: RSI v2 self-test (step credit, roofline, judgment, curriculum)
+        run: python scripts/rsi_v2_selftest.py
       - name: Knowledge-store concurrency (50 consecutive runs)
         run: python scripts/atomic_io_selftest.py --loop 50

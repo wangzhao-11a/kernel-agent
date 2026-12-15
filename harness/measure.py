@@ -2,8 +2,9 @@
 
 Each round measures the baseline and the candidate back to back; the order flips
 every round (A-B, B-A, ...) so slow drift inside a round cannot systematically
-favour either side.  The per-round speedups are bootstrapped to a 95% CI, which
-is what the success gate (1 + epsilon) consumes.
+favour either side.  The per-round speedups give a 95% CI (t-interval on logs
+below 8 rounds, bootstrap above: `harness.stats.speedup_ci`), which is what the
+success gate (1 + epsilon) consumes.
 """
 from __future__ import annotations
 
@@ -72,7 +73,8 @@ def ab_benchmark(solution_fn, baseline_fn, input_sets, device: str,
     return {
         "clock_anomalies": clock_anomalies,
         "speedup": round(float(statistics.median(speedups)), 4),
-        "speedup_ci": [round(float(x), 4) for x in stats_mod.bootstrap_ci(speedups)],
+        "speedup_ci": [round(float(x), 4) for x in stats_mod.speedup_ci(speedups)],
+        "ci_method": ("t-log" if len(speedups) < stats_mod.SMALL_N else "bootstrap-median"),
         "n_rounds": rounds,
         "rounds": per_round,
         "stability_delta": round(float(stability), 4),

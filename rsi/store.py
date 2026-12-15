@@ -341,7 +341,73 @@ class StrategyStore:
                     if e.get("outcome") == "success"
                     and e.get("holdout_ok") is True}
             runs.discard("")
-            st["confidence"] = "verified" if len(runs) >= 2 else "candidate"
+            if len(runs) >= 2:
+                st["confidence"] = "verified"
+            elif st.get("confidence") not in ("supported", "verified"):
+                # One success is not a reproduction, but it must not demote a
+                # practice that step evidence already supports.
+                st["confidence"] = "candidate"
+        st["updated"] = _now()
+        return st
+
+    # ---------------------------------------------------------------- step credit
+    def record_step(self, sid, step: dict):
+        """Credit one parent->child step (see rsi.steps) to a practice in its delta."""
+        with self.transaction():
+            return self._record_step(sid, step)
+
+    def _record_step(self, sid, step: dict):
+        import math
+
+        st = self.strategies.get(sid)
+        if st is None:
+            raise KeyError("unknown strategy id %r (the store changed under this caller)" % sid)
+        stats = st.setdefault("step_stats", {})
+        for key in ("effective", "neutral", "negative", "broke", "from_reference",
+                    "single_effective", "single_negative", "log_gain_n"):
+            stats.setdefault(key, 0)
+        stats.setdefault("log_gain_sum", 0.0)
+        outcome = step.get("outcome")
+        single = bool(step.get("single_change"))
+        from_reference = step.get("parent_kind") != "attempt"
+        row = {
+            "id": step.get("id"), "run_id": step.get("run_id"), "task": step.get("task"),
+            "outcome": outcome, "ratio": step.get("ratio"), "single_change": single,
+            "parent_kind": step.get("parent_kind"), "hardware": step.get("hardware"),
+            "at": _now(),
+        }
+        st.setdefault("step_evidence", []).append(row)
+        st["step_evidence"] = st["step_evidence"][-40:]
+        if from_reference:
+            # Reference -> first solution changes everything at once: it is
+            # recorded, but it is not a local A/B of this practice.
+            stats["from_reference"] += 1
+            st["updated"] = _now()
+            return st
+        if outcome in ("effective", "neutral", "negative", "broke"):
+            stats[outcome] += 1
+        if single and outcome == "effective":
+            stats["single_effective"] += 1
+        if single and outcome == "negative":
+            stats["single_negative"] += 1
+        ratio = step.get("ratio")
+        if single and outcome in ("effective", "neutral", "negative") and ratio and float(ratio) > 0:
+            stats["log_gain_sum"] = round(float(stats["log_gain_sum"]) + math.log(float(ratio)), 6)
+            stats["log_gain_n"] += 1
+
+        # Promotion ladder: seed/candidate -> supported needs single-change wins
+        # from two different runs and more wins than single-change regressions.
+        # verified (ablation + holdout, record_evidence) is never touched here.
+        win_runs = {str(e.get("run_id") or "") for e in st["step_evidence"]
+                    if e.get("outcome") == "effective" and e.get("single_change")
+                    and e.get("parent_kind") == "attempt"}
+        win_runs.discard("")
+        confidence = st.get("confidence")
+        if (confidence in ("seed", "candidate") and len(win_runs) >= 2
+                and stats["single_negative"] < stats["single_effective"]):
+            st["confidence"] = "supported"
+        elif confidence == "supported" and stats["single_negative"] >= stats["single_effective"]:
+            st["confidence"] = "candidate"
         st["updated"] = _now()
         return st
 

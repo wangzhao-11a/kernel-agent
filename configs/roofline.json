@@ -1,0 +1,5 @@
+{
+  "schema_version": 1,
+  "note": "Measured (achievable) peaks per device key. Fill with: python scripts/calibrate_roofline.py --device npu --write. A device that is not listed gets no roofline feedback.",
+  "devices": {}
+}
